@@ -11,8 +11,6 @@ function Root() {
     window.addEventListener('hashchange', f)
     return () => window.removeEventListener('hashchange', f)
   }, [])
-  // Halaman utama = data nyata dari Supabase/Telegram.
-  // Desain lama (data karangan di dalam kode) hanya di #desain-lama
   return hash === '#desain-lama' ? <App /> : <RekapTTR />
 }
 
