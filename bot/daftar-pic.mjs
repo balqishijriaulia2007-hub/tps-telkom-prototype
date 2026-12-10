@@ -1,4 +1,4 @@
-// Daftar PIC: username Telegram (huruf kecil, tanpa @) -> nama lengkap dan inisial.
+  // Daftar PIC: username Telegram (huruf kecil, tanpa @) -> nama lengkap dan inisial.
 export const PIC = {
   liiaabal: { nama: "Balqis Hijriaulia", inisial: "BH" },
   sissyanza: { nama: "Siska Anzani", inisial: "SA" },

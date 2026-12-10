@@ -1,14 +1,19 @@
-// Bot pemantau: menerima /ambil, /update, /selesai dari PIC di grup.
-// Di grup hanya inisial yang tampil; nama lengkap dipakai di Excel.
+// Bot pemantau: /ambil, /update, /selesai, dan status kerja (/BH_open, /BH_close, /BH_cuti [hari]).
+// Di grup hanya inisial yang tampil; nama lengkap dipakai di Excel dan web.
 import { buatExcel } from "./ekspor-excel.mjs";
 import { PIC, inisialPic } from "./daftar-pic.mjs";
+import { pulihkanCuti } from "./tag-pic.mjs";
 
 const TG = (process.env.TELEGRAM_BOT_TOKEN ?? "").trim();
 const URL = (process.env.SUPABASE_URL ?? "").trim().replace(/\/+$/, "");
 const KEY = (process.env.SUPABASE_SECRET_KEY ?? "").trim();
 
-// Yang boleh memakai perintah = semua username di bot/daftar-pic.mjs
 const BOLEH = Object.keys(PIC);
+const HANYA_DIRI_SENDIRI = false;    // true = hanya orangnya sendiri yang boleh ubah statusnya
+const LEPAS_TIKET_SAAT_PULANG = true; // true = tiket yang dipegang dikembalikan saat pulang/cuti
+const PETA_INISIAL = Object.fromEntries(
+  Object.entries(PIC).map(([u, p]) => [p.inisial.toLowerCase(), u])
+);
 
 if (!TG || !URL || !KEY) {
   console.log("Periksa bot/.env: token, SUPABASE_URL, dan SUPABASE_SECRET_KEY harus terisi.");
@@ -48,20 +53,109 @@ async function kirim(chatId, thread, teks) {
 
 const jam = (menit) =>
   String(Math.floor(menit / 60)).padStart(2, "0") + ":" + String(Math.floor(menit % 60)).padStart(2, "0");
+const tanggal = (iso) =>
+  new Date(iso).toLocaleDateString("id-ID", { timeZone: "Asia/Jakarta", day: "numeric", month: "long" });
+
+// 00.00 WIB, n hari setelah hari ini
+function akhirCuti(n) {
+  const w = new Date(Date.now() + 7 * 3600 * 1000);
+  return new Date(Date.UTC(w.getUTCFullYear(), w.getUTCMonth(), w.getUTCDate() + n) - 7 * 3600 * 1000).toISOString();
+}
 
 const BANTUAN = [
   "Perintah bot (contoh):",
   "/ambil INC90000003",
   "/update INC90000003 tim sudah di lokasi",
   "/selesai INC90000003 kabel sudah disambung",
+  "",
+  "Status kerja (pakai inisial):",
+  "/BH_open     = masuk, bisa di-tag",
+  "/BH_close    = pulang, tidak di-tag",
+  "/BH_cuti 3   = cuti 3 hari, kembali otomatis",
+  "/BH_cuti     = cuti sampai /BH_open",
 ].join("\n");
+
+async function ubahStatus(balas, user, inisialTarget, jenis, argumen) {
+  const target = PETA_INISIAL[inisialTarget];
+  if (!target)
+    return balas(
+      `Inisial "${inisialTarget.toUpperCase()}" tidak dikenal. Yang terdaftar: ${Object.values(PIC)
+        .map((p) => p.inisial)
+        .join(", ")}`
+    );
+  if (HANYA_DIRI_SENDIRI && target !== user)
+    return balas("Kamu hanya bisa mengubah status dirimu sendiri.");
+
+  const ins = PIC[target].inisial;
+  let patch;
+  let sampai = null;
+
+  if (jenis === "open") {
+    patch = { aktif: true, status_kerja: "masuk", cuti_sampai: null };
+  } else if (jenis === "close") {
+    patch = { aktif: false, status_kerja: "pulang", cuti_sampai: null };
+  } else {
+    if (argumen) {
+      const n = Number(argumen);
+      if (!Number.isInteger(n) || n < 1 || n > 60)
+        return balas(`Jumlah hari cuti harus angka 1 sampai 60.\nContoh: /${ins}_cuti 3`);
+      sampai = akhirCuti(n);
+    }
+    patch = { aktif: false, status_kerja: "cuti", cuti_sampai: sampai };
+  }
+  await sb(`pics?username=eq.${target}`, {
+    method: "PATCH",
+    body: JSON.stringify({ ...patch, status_diubah: new Date().toISOString() }),
+  });
+
+  if (jenis === "open") return balas(`🟢 ${ins} masuk (OPEN). Mulai sekarang bisa di-tag dan mengambil tiket.`);
+
+  // pulang/cuti: kembalikan tiket yang masih dipegang
+  const oleh = "@" + target;
+  const pegang =
+    (await sb(`tickets?select=id,ticket_id&pic_telegram=eq.${encodeURIComponent(oleh)}&status=neq.Closed`)) ?? [];
+  let info = "";
+  if (pegang.length) {
+    const daftar = pegang.map((t) => t.ticket_id).join(", ");
+    if (LEPAS_TIKET_SAAT_PULANG) {
+      await sb(`tickets?id=in.(${pegang.map((t) => t.id).join(",")})`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Open", pic_telegram: null }),
+      });
+      await sb("ticket_updates", {
+        method: "POST",
+        body: JSON.stringify(
+          pegang.map((t) => ({
+            ticket_id: t.id,
+            jenis: "progress",
+            keterangan: `Dikembalikan ke daftar belum ditangani karena ${ins} ${jenis === "cuti" ? "cuti" : "pulang"}`,
+            oleh,
+          }))
+        ),
+      });
+      info = `\n↩️ ${pegang.length} tiket dikembalikan ke daftar belum ditangani: ${daftar}`;
+    } else {
+      info = `\n⚠️ Masih memegang ${pegang.length} tiket: ${daftar}`;
+    }
+  }
+
+  if (jenis === "close")
+    return balas(`🔴 ${ins} pulang (CLOSE). Tidak akan di-tag sampai /${ins}_open.${info}`);
+  return balas(
+    sampai
+      ? `🏖 ${ins} cuti sampai ${tanggal(new Date(new Date(sampai).getTime() - 3600 * 1000).toISOString())}. Kembali otomatis ${tanggal(sampai)}, atau lebih awal dengan /${ins}_open.${info}`
+      : `🏖 ${ins} cuti tanpa batas waktu. Kembali dengan /${ins}_open.${info}`
+  );
+}
 
 async function tangani(m) {
   const teks = (m.text ?? "").trim();
   if (!teks.startsWith("/")) return;
   const [mentah, tiketMentah, ...sisa] = teks.split(/\s+/);
   const perintah = mentah.split("@")[0].toLowerCase();
-  if (!["/ambil", "/update", "/selesai", "/bantuan"].includes(perintah)) return;
+  const status = perintah.match(/^\/([a-z]+)_(open|close|cuti)$/);
+  const biasa = ["/ambil", "/update", "/selesai", "/bantuan"];
+  if (!status && !biasa.includes(perintah)) return;
 
   const balas = (t) => kirim(m.chat.id, m.message_thread_id, t);
   const user = (m.from?.username ?? "").toLowerCase();
@@ -71,13 +165,28 @@ async function tangani(m) {
         user ? "@" + user : "(tidak punya username)"
       }`
     );
+
+  await pulihkanCuti(); // cuti yang sudah lewat tanggalnya otomatis kembali masuk
+
+  if (status) return ubahStatus(balas, user, status[1], status[2], tiketMentah);
   if (perintah === "/bantuan") return balas(BANTUAN);
+
+  // Tolak kalau PIC sedang pulang atau cuti
+  const [saya] = (await sb(`pics?select=aktif,status_kerja,cuti_sampai&username=eq.${user}`)) ?? [];
+  if (saya && !saya.aktif) {
+    const ins = inisialPic(user);
+    if (saya.status_kerja === "cuti")
+      return balas(
+        `⛔ Status kamu sedang CUTI${saya.cuti_sampai ? " sampai " + tanggal(saya.cuti_sampai) : ""}. Ketik /${ins}_open untuk kembali lebih awal.`
+      );
+    return balas(`⛔ Status kamu sedang OFF (pulang). Ketik /${ins}_open dulu.`);
+  }
 
   const tiketId = (tiketMentah ?? "").toUpperCase();
   if (!/^INC\d+$/.test(tiketId)) return balas("Tulis nomor tiketnya.\n\n" + BANTUAN);
   const keterangan = sisa.join(" ").trim();
-  const oleh = "@" + user; // disimpan di database (dipetakan ke nama lengkap di Excel)
-  const inisial = inisialPic(user); // ditampilkan di grup
+  const oleh = "@" + user;
+  const inisial = inisialPic(user);
 
   const [t] = await sb(
     `tickets?select=id,ticket_id,status,waktu_mulai,districts(nama),sla_policies(target_menit)&ticket_id=eq.${tiketId}`
